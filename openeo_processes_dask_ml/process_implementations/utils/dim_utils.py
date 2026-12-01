@@ -131,6 +131,20 @@ def get_geometry_dim_name(dc: xr.DataArray | xr.Dataset) -> str:
         raise DimensionMissing("Could not find a geometry dimension in the datacube")
 
 
+def get_embedding_dim_names(dc: xr.DataArray | xr.Dataset) -> list[str]:
+    dims = []
+
+    if "patch_x" in dc.dims:
+        dims.append("patch_x")
+    if "patch_y" in dc.dims:
+        dims.append("patch_y")
+
+    emb_dim = get_embedding_dim_name(dc)
+    dims.append(emb_dim)
+
+    return dims
+
+
 def is_raster_datacube(dc: xr.DataArray | xr.Dataset) -> bool:
     try:
         _ = get_spatial_dim_names(dc)
