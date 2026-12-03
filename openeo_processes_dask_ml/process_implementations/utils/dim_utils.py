@@ -134,10 +134,17 @@ def get_geometry_dim_name(dc: xr.DataArray | xr.Dataset) -> str:
 def get_embedding_dim_names(dc: xr.DataArray | xr.Dataset) -> list[str]:
     dims = []
 
+    if "patch" in dc.dims:
+        dims.append("patch")
     if "patch_x" in dc.dims:
         dims.append("patch_x")
     if "patch_y" in dc.dims:
         dims.append("patch_y")
+
+    if len(dims) == 3:
+        raise Exception(
+            "Invalid Embedding datacube: Datacube contains dimensions patch, patch_x and patch_y, but must contain either patch, or patch_x and patch_y"
+        )
 
     emb_dim = get_embedding_dim_name(dc)
     dims.append(emb_dim)
