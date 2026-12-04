@@ -1,0 +1,44 @@
+{
+    "id": "mask_embeddings",
+    "summary": "",
+    "description": "",
+    "categories": [
+        "embeddings"
+    ],
+    "experimental": true,
+    "parameters": [
+        {
+            "name": "data",
+            "description": "",
+            "schema": {
+                "type": "object",
+                "subtype": "datacube"
+            }
+        },
+        {
+            "name": "mask",
+            "description": "",
+            "schema": {
+                "type": "object",
+                "subtype": "datacube"
+            }
+        },
+        {
+            "name": "replacement",
+            "description": "",
+            "schema": {
+                "type": "numeric"
+            }
+        }
+    ],
+    "returns": {
+        "description": "masked datacube",
+        "schema": {
+            "type": "object",
+            "subtype": "datacube",
+            "dimensions": {
+                "type": "other"
+            }
+        }
+    }
+}
