@@ -23,14 +23,15 @@ from openeo_processes_dask_ml.process_implementations.constants import (
 )
 from openeo_processes_dask_ml.process_implementations.utils import dim_utils, zip_utils
 
-_TYPE_NAMES = {
-    0: "Point",
-    1: "LineString",
-    2: "Polygon",
-    3: "MultiPoint",
-    4: "MultiLineString",
-    5: "MultiPolygon",
-    6: "GeometryCollection",
+_GEOPARQUET_TYPE_NAMES: dict[int, str] = {
+    shapely.GeometryType.POINT: "Point",
+    shapely.GeometryType.LINESTRING: "LineString",
+    shapely.GeometryType.LINEARRING: "LineString",  # GeoParquet doesn't have LinearRing
+    shapely.GeometryType.POLYGON: "Polygon",
+    shapely.GeometryType.MULTIPOINT: "MultiPoint",
+    shapely.GeometryType.MULTILINESTRING: "MultiLineString",
+    shapely.GeometryType.MULTIPOLYGON: "MultiPolygon",
+    shapely.GeometryType.GEOMETRYCOLLECTION: "GeometryCollection",
 }
 
 logger = logging.getLogger(__name__)
@@ -241,7 +242,7 @@ def _geometry_types(geoms: np.ndarray) -> list[str]:
     combos = np.unique(np.stack([ids, zs], axis=1), axis=0)
     out = set()
     for tid, z in combos:
-        name = _TYPE_NAMES.get(int(tid))
+        name = _GEOPARQUET_TYPE_NAMES.get(int(tid))
         if name:
             out.add(f"{name} Z" if z else name)
     return sorted(out)
