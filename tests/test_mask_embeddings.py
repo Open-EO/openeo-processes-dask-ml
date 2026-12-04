@@ -4,6 +4,7 @@ import shapely
 import xarray as xr
 import xvec
 from dask import array as da
+from openeo_processes_dask.process_implementations.exceptions import DimensionMismatch
 
 from openeo_processes_dask_ml.process_implementations import mask_embeddings
 
@@ -346,3 +347,15 @@ def test_vector_patch_xy_temporal(
 
     x = x.compute()
     assert_nan_count(x, replacement, 500, 1)
+
+
+def test_incompatible_cubes(
+    raster_emb_cube: xr.DataArray,
+    vector_emb_cube: xr.DataArray,
+    vector_mask_no_temporal: xr.DataArray,
+    raster_mask_no_temporal: xr.DataArray,
+):
+    with pytest.raises(DimensionMismatch):
+        mask_embeddings(raster_emb_cube, vector_mask_no_temporal)
+    with pytest.raises(DimensionMismatch):
+        mask_embeddings(vector_emb_cube, raster_mask_no_temporal)
