@@ -1,7 +1,7 @@
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,7 +17,7 @@ import shapely
 import xarray as xr
 import xvec  # xr xvec accessor, do not remove, even if IDE says we dont need it
 from openeo_processes_dask.process_implementations.exceptions import DimensionMissing
-from pyproj import CRS
+from pyproj import CRS, Transformer
 
 from openeo_processes_dask_ml.process_implementations.constants import (
     OPENEO_RESULTS_PATH,
@@ -74,7 +74,8 @@ def _get_stac_item_template(_id: str) -> dict:
 
 
 def _save_as_zarr(datacube: xr.DataArray, result_dir: Path, zarr_dir: Path) -> Path:
-    saved = datacube.to_zarr(zarr_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    saved = datacube.to_zarr(zarr_dir, compute=True)
     zip_path = zip_utils.create_zip_archive(
         result_dir, zarr_dir, "results.zarr.zip", saved
     )
@@ -97,32 +98,40 @@ def _set_stac_spatial_metadata(stac_metadata: dict, bbox: list[float]):
 def _set_stac_spatial_metadata_raster(stac_metadata: dict, datacube: xr.DataArray):
     x_dim, y_dim = dim_utils.get_spatial_dim_names(datacube)
 
-    # todo: convert coords to wgs84
-    xmin = float(min(datacube.coords[x_dim].data))
-    ymin = float(min(datacube.coords[y_dim].data))
-    xmax = float(max(datacube.coords[x_dim].data))
-    ymax = float(max(datacube.coords[y_dim].data))
-    bbox = [xmin, ymin, xmax, ymax]
-    _set_stac_spatial_metadata(stac_metadata, bbox)
+    xmin = float(datacube.coords[x_dim].min())
+    ymin = float(datacube.coords[y_dim].min())
+    xmax = float(datacube.coords[x_dim].max())
+    ymax = float(datacube.coords[y_dim].max())
+
+    crs = (
+        datacube.rio.crs
+        if hasattr(datacube, "rio") and datacube.rio.crs
+        else datacube.attrs.get("crs")
+    )
+    if crs is not None and CRS.from_user_input(crs) != CRS.from_epsg(4326):
+        transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+        xmin, ymin, xmax, ymax = transformer.transform_bounds(xmin, ymin, xmax, ymax)
+
+    _set_stac_spatial_metadata(stac_metadata, [xmin, ymin, xmax, ymax])
 
 
 def _set_stac_time_metadata(stac_metadata: dict, datacube: xr.DataArray):
     try:
         time_dim = dim_utils.get_time_dim_name(datacube)
-        if len(datacube.coords[time_dim]) > 1:
-            tmin = min(datacube.coords[time_dim].data)
-            tmax = max(datacube.coords[time_dim].data)
-            stac_metadata["properties"]["start_datetime"] = tmin.isoformat()
-            stac_metadata["properties"]["end_datetime"] = tmax.isoformat()
-            del stac_metadata["properties"]["datetime"]
+        time_vals = datacube.coords[time_dim].values
+        if len(time_vals) > 1:
+            tmin = pd.Timestamp(time_vals.min()).isoformat()
+            tmax = pd.Timestamp(time_vals.max()).isoformat()
+            stac_metadata["properties"]["start_datetime"] = tmin
+            stac_metadata["properties"]["end_datetime"] = tmax
+            stac_metadata["properties"].pop("datetime", None)
         else:
-            t = datacube.coords[time_dim].data[0]
-            stac_metadata["properties"]["datetime"] = t.isoformat()
+            t = pd.Timestamp(time_vals[0]).isoformat()
+            stac_metadata["properties"]["datetime"] = t
     except DimensionMissing:
-        dt = str(datetime.now())
-        stac_metadata["properties"]["datetime"] = dt
-        del stac_metadata["properties"]["start_datetime"]
-        del stac_metadata["properties"]["end_datetime"]
+        stac_metadata["properties"]["datetime"] = datetime.now(timezone.utc).isoformat()
+        stac_metadata["properties"].pop("start_datetime", None)
+        stac_metadata["properties"].pop("end_datetime", None)
 
 
 def _get_embedding_metadata(datacube: xr.DataArray) -> tuple[str, list[int]]:
@@ -186,10 +195,10 @@ def _update_stac_metadata_raster_cube(
 
 def _set_stac_spatial_metadata_vector(stac_metadata: dict, datacube: xr.DataArray):
     geom_dim = dim_utils.get_geometry_dim_name(datacube)
-
-    crs = datacube[geom_dim].attrs.get("crs")
-    to_crs = "EPSG:4326"
-    geoms = gpd.GeoSeries(datacube.coords[geom_dim].values, crs=crs).to_crs(to_crs)
+    crs = _get_crs(datacube, geom_dim)
+    geoms = gpd.GeoSeries(datacube.coords[geom_dim].values, crs=crs)
+    if crs is not None:
+        geoms = geoms.to_crs("EPSG:4326")
 
     bbox = geoms.total_bounds.tolist()
     _set_stac_spatial_metadata(stac_metadata, bbox)
