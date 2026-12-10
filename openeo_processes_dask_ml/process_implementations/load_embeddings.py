@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime as Datetime
@@ -164,7 +165,7 @@ def _snap_slice_to_chunks(
 
 
 def _load_zarr(
-    path: str, bbox: BoundingBox | None, temporal_extent: TemporalInterval
+    path: str, bbox: BoundingBox | None, temporal_extent: TemporalInterval | None
 ) -> xr.DataArray:
     """
     Load a zarr store into an xarray.DataArray.
@@ -1071,7 +1072,12 @@ def _get_collection_asset_media_type(
 
         emb_data_format = emb_data_formats[0]
 
-    return emb_data_format
+    if emb_data_format is not None:
+        return emb_data_format
+
+    raise Exception(
+        "Could not figure out media type of embedding assets from STAC metadata."
+    )
 
 
 # parts of this function have been taken from this script
@@ -1128,12 +1134,20 @@ def load_embeddings(
 ) -> xr.DataArray:
     stac_obj_dict = stac_utils.load_stac_json(url)
 
-    # todo: validate STAC and embedding extension
-
     try:
         stac_obj = pystac.read_dict(stac_obj_dict)
     except pystac.STACTypeError as e:
         raise OpenEOException("Provided URL does not point to a valid STAC object")
+
+    # validate that STAC object implements embedding extension (any version)
+    # todo: migrate to stac_obj.ext.has("emb") once emb extension is merged
+    pattern = re.compile(
+        r"^https://stac-extensions\.github\.io/embeddings/[^/]+/schema\.json$"
+    )
+    if not any(pattern.match(s) for s in stac_obj.stac_extensions):
+        raise OpenEOException(
+            "Provided STAC object does not implement the Embedding extension"
+        )
 
     if isinstance(stac_obj, pystac.Item):
         datacube = _load_embedding_item(
