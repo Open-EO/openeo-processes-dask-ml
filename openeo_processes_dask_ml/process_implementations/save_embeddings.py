@@ -391,10 +391,16 @@ def _write_vector_cube_parquet(
         da = da.transpose(*order)
 
     # check if all emb_dims are in the same chunk
-    is_split = any(len(da.chunks[da.get_axis_num(dim)]) > 1 for dim in emb_dims)
-    if is_split:
-        new_chunks = {dim: -1 for dim in emb_dims}
-        da = da.chunk(new_chunks)
+    if not da.chunks:
+        # Eager NumPy array: chunk along geometry, keep embedding dims unchunked
+        chunk_spec = {geom_dim: "auto", **{dim: -1 for dim in emb_dims}}
+        if time_dim is not None and time_dim in da.dims:
+            chunk_spec[time_dim] = 1
+        da = da.chunk(chunk_spec)
+    else:
+        is_split = any(len(da.chunks[da.get_axis_num(dim)]) > 1 for dim in emb_dims)
+        if is_split:
+            da = da.chunk({dim: -1 for dim in emb_dims})
 
     geoms = np.asarray(da[geom_dim].values, dtype=object)
     crs = _get_crs(da, geom_dim)
