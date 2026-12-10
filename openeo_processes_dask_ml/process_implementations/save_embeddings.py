@@ -353,36 +353,41 @@ def _write_vector_cube_parquet(
             raise ValueError(f"Missing required dimension {dim!r}; dims={da.dims}")
 
     ordered_patch_emb_dims = {"patch_x", "patch_y"}
-    unordere_patch_emb_dim = "patch"
+    unordered_patch_emb_dim = "patch"
 
     extra = set(da.dims) - {
         geom_dim,
         emb_dim,
         time_dim,
         *ordered_patch_emb_dims,
-        unordere_patch_emb_dim,
+        unordered_patch_emb_dim,
     }
     if extra:
         raise ValueError(f"Unexpected extra dimension(s): {sorted(extra)}")
 
-    has_ordered_patch_embs = (
-        True if all([p in da.dims for p in ordered_patch_emb_dims]) else False
-    )
-    has_unordered_patch_embs = True if unordere_patch_emb_dim in da.dims else False
+    present_ordered = ordered_patch_emb_dims.intersection(da.dims)
+    if present_ordered and present_ordered != ordered_patch_emb_dims:
+        raise ValueError(
+            f"Incomplete ordered patch dimensions: found {sorted(present_ordered)}, "
+            f"expected both {sorted(ordered_patch_emb_dims)}."
+        )
+
+    has_ordered_patch_embs = present_ordered == ordered_patch_emb_dims
+    has_unordered_patch_embs = unordered_patch_emb_dim in da.dims
     has_time = time_dim is not None and time_dim in da.dims
 
     if has_ordered_patch_embs and has_unordered_patch_embs:
         raise NotImplementedError(
             f"Unsupported embedding data cube: "
             f"Cube must contain either {ordered_patch_emb_dims} or "
-            f"{unordere_patch_emb_dim}.\n"
+            f"{unordered_patch_emb_dim}.\n"
             f"The given cube contains all three."
         )
 
     if has_ordered_patch_embs:  # has patch_x, patch_y and embedding dimensions
         emb_dims = ("patch_x", "patch_y", emb_dim)
     elif has_unordered_patch_embs:  # has patch and embedding dimensions
-        emb_dims = (unordere_patch_emb_dim, emb_dim)
+        emb_dims = (unordered_patch_emb_dim, emb_dim)
     else:  # only contains "embedding" dimension
         emb_dims = (emb_dim,)
 
