@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime as Datetime
@@ -416,19 +417,51 @@ def _load_tiff(path: str) -> xr.DataArray:
 
 
 def _fixed_size_list_to_numpy(
-    col: pa.ChunkedArray | pa.Array, emb_shape: tuple[int, ...], dtype
+    col: pa.ChunkedArray | pa.Array,
+    emb_col_shape: tuple[int, ...],
+    actual_emb_shape: tuple[int, ...],
+    dtype,
 ) -> np.ndarray:
-    """(Nested) FixedSizeList column -> ndarray of shape (n_rows, *emb_shape), near zero-copy."""
+    """(Nested) FixedSizeList column -> ndarray of shape (n_rows, *emb_shape), near zero-copy.
+
+    The resulting embedding shape is determined as follows:
+
+    * If ``actual_emb_shape`` is None or equals ``emb_col_shape``, the (nested)
+      FixedSizeLists are unwrapped and the result has shape ``(n_rows, *emb_col_shape)``.
+    * If the column is a flat FixedSizeList (``len(emb_col_shape) == 1``) whose size
+      equals ``math.prod(actual_emb_shape)``, each embedding is reshaped to
+      ``actual_emb_shape`` and the result has shape ``(n_rows, *actual_emb_shape)``.
+    * Otherwise a ValueError is raised.
+    """
+    emb_col_shape = tuple(emb_col_shape)
+    actual_emb_shape = tuple(actual_emb_shape)
+
+    # Determine the target per-row shape before doing any work.
+    if actual_emb_shape == emb_col_shape:
+        target_shape = emb_col_shape
+    elif len(emb_col_shape) == 1 and emb_col_shape[0] == math.prod(actual_emb_shape):
+        target_shape = actual_emb_shape
+    else:
+        raise ValueError(
+            f"Mismatch between embedding shape in metadata ({actual_emb_shape}) and "
+            f"embedding vectors in parquet file ({emb_col_shape}). shapes must be equal,"
+            f" or the column must be a flat FixedSizeList whose size equals the product "
+            f"of the requested shape."
+        )
+
     arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
     n_rows = len(arr)
-    for _ in emb_shape:  # peel off one FixedSizeList level per embedding dimension
+    for _ in emb_col_shape:  # peel off one FixedSizeList level per embedding dimension
         if arr.null_count:
             # flatten() silently drops null lists -> reshape would fail cryptically
             raise ValueError("Null embeddings are not supported.")
         arr = arr.flatten()  # respects slice offsets
+
+    # The flattened values are contiguous and row-major, so reshaping to either
+    # (n_rows, *emb_col_shape) or (n_rows, *actual_emb_shape) is a view, not a copy.
     return (
         arr.to_numpy(zero_copy_only=False)
-        .reshape(n_rows, *emb_shape)
+        .reshape(n_rows, *target_shape)
         .astype(dtype, copy=False)
     )
 
@@ -495,7 +528,8 @@ def _prepare_geoparquet(
     bbox: BoundingBox | None,
     geom_column_name: str,
     embedding_col_names: list[str],
-    emb_shape: tuple[int, ...],
+    emb_col_shape: tuple[int, ...],
+    actual_emb_shape: tuple[int, ...],
     emb_dtype: np.dtype,
     to_epsg_4326: bool = False,
 ) -> tuple[NDArray[shapely.Geometry], da.Array]:
@@ -554,14 +588,20 @@ def _prepare_geoparquet(
     # --- embeddings: Arrow buffers -> numpy, no per-row Python ---------------
     emb = np.stack(
         [
-            _fixed_size_list_to_numpy(table.column(c), emb_shape, emb_dtype)
+            _fixed_size_list_to_numpy(
+                table.column(c), emb_col_shape, actual_emb_shape, emb_dtype
+            )
             for c in embedding_col_names
         ],
         axis=0,
     )  # (n_embedding_cols, n_rows, *emb_shape)
 
+    emb_dim_count = (
+        len(actual_emb_shape) if actual_emb_shape is not None else len(emb_col_shape)
+    )
+
     # wrap with sensible chunks: all time-columns together, rows auto-chunked
-    embedding_array = da.from_array(emb, chunks=(-1, "auto", *(-1,) * len(emb_shape)))
+    embedding_array = da.from_array(emb, chunks=(-1, "auto", *(-1,) * emb_dim_count))
     return geoms, embedding_array
 
 
@@ -670,7 +710,7 @@ def _load_parquet_item(
     # we have already asserted that all embedding columns are same shape and dtype
 
     emb_col_type = parquet_schema.field(embedding_col_names[0]).type
-    emb_shape, emb_dtype = _get_parquet_embedding_shape_and_dtype(emb_col_type)
+    emb_col_shape, emb_dtype = _get_parquet_embedding_shape_and_dtype(emb_col_type)
 
     # get geometry column name
     geo_metadata_bytes = parquet_schema.metadata.get(b"geo")
@@ -686,6 +726,16 @@ def _load_parquet_item(
             "metadata could be found."
         )
 
+    actual_emb_shape = emb_col_shape
+    emb_metadata_bytes = parquet_schema.metadata.get(b"emb")
+    if emb_metadata_bytes:
+        emb_metadata = json.loads(emb_metadata_bytes.decode("utf-8"))
+        emb_metadata_shape = emb_metadata.get("emb:dimensions")
+        if isinstance(emb_metadata_shape, list) and all(
+            isinstance(x, int) for x in emb_metadata_shape
+        ):
+            actual_emb_shape = tuple(emb_metadata_shape)
+
     if to_epsg_4326:
         crs = "EPSG:4326"
     else:
@@ -698,7 +748,8 @@ def _load_parquet_item(
         bbox,
         geom_column_name,
         embedding_col_names,
-        emb_shape,
+        emb_col_shape,
+        actual_emb_shape,
         emb_dtype,
         to_epsg_4326,
     )
@@ -711,15 +762,17 @@ def _load_parquet_item(
         pass
 
     # infer dimensions based on embedding shape
-    if len(emb_shape) == 1:
+    if len(actual_emb_shape) == 1:
         emb_dims = ["embedding"]
-    elif len(emb_shape) == 2:
+    elif len(actual_emb_shape) == 2:
         emb_dims = ["patch", "embedding"]
-    elif len(emb_shape) == 3:
+    elif len(actual_emb_shape) == 3:
         emb_dims = ["patch_x", "patch_y", "embedding"]
     else:
         raise NotImplementedError(
-            f"Embeddings of shape {emb_shape} unsupported. Embeddings shape must be 1D (embedding), 2D (patch, embedding), or 3D (patch_x, patch_y, embedding)"
+            f"Embeddings of shape {actual_emb_shape} unsupported. Embeddings shape "
+            f"must be 1D (embedding), 2D (patch, embedding), or 3D (patch_x, patch_y, "
+            f"embedding)"
         )
 
     emb_cube = xr.DataArray(

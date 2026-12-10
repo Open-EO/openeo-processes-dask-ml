@@ -147,7 +147,7 @@ def test_load_tiff_1x1():
 def test_prepare_geoparquet_without_bbox_without_transform():
     path = "tests/data/embeddings.parquet"
     geom_array, da_array = _prepare_geoparquet(
-        path, None, "geometry", ["embedding"], (4,), np.float32, False
+        path, None, "geometry", ["embedding"], (4,), (4,), np.float32, False
     )
     poly_utm: shapely.Polygon = shapely.box(404000, 5756000, 406000, 5758000)
     poly_wgs84 = shapely.box(0, 0, 180, 90)
@@ -167,7 +167,7 @@ def test_prepare_geoparquet_without_bbox_without_transform():
 def test_prepare_geoparquet_without_bbox_with_transform():
     path = "tests/data/embeddings.parquet"
     geom_array, da_array = _prepare_geoparquet(
-        path, None, "geometry", ["embedding"], (4,), np.float32, True
+        path, None, "geometry", ["embedding"], (4,), (4,), np.float32, True
     )
     poly_utm: shapely.Polygon = shapely.box(404000, 5756000, 406000, 5758000)
     poly_wgs84 = shapely.box(0, 0, 180, 90)
@@ -195,7 +195,7 @@ def test_prepare_geoparquet_with_bbox_without_transform():
 
     path = "tests/data/embeddings.parquet"
     geom_array, da_array = _prepare_geoparquet(
-        path, bbox, "geometry", ["embedding"], (4,), np.float32, False
+        path, bbox, "geometry", ["embedding"], (4,), (4,), np.float32, False
     )
     poly_utm: shapely.Polygon = shapely.box(404000, 5756000, 406000, 5758000)
     poly_wgs84 = shapely.box(0, 0, 180, 90)
@@ -223,7 +223,7 @@ def test_prepare_geoparquet_with_bbox_with_transform():
 
     path = "tests/data/embeddings.parquet"
     geom_array, da_array = _prepare_geoparquet(
-        path, bbox, "geometry", ["embedding"], (4,), np.float32, True
+        path, bbox, "geometry", ["embedding"], (4,), (4,), np.float32, True
     )
     poly_utm: shapely.Polygon = shapely.box(404000, 5756000, 406000, 5758000)
     poly_wgs84 = shapely.box(0, 0, 180, 90)
