@@ -516,30 +516,21 @@ def _save_metadata_file(stac_metadata: dict, metadata_path: Path) -> bool:
 
 
 def save_embeddings(data: xr.DataArray) -> bool:
-    # you can call this method form your project-specific save-results process
-    # if this method returns True, saving was successful, you can skip your own save-result code
-    # if it returns False, saving was unsuccessful (i.e. no embeddings DC) and you can run your own save-result code
-
-    if "embedding" not in data.dims:
-        raise DimensionMissing(
-            "Datacube does not contain an embedding dimension. It therefore can not "
-            "be used in the save_embeddings process"
-        )
+    # Raises DimensionMissing if no valid embedding dimension exists
+    dim_utils.get_embedding_dim_name(data)
 
     _id = str(uuid4())
     result_dir = Path(OPENEO_RESULTS_PATH) / _id
     metadata_path = result_dir / "result.json"
 
     stac_metadata = _get_stac_item_template(_id)
-
     data_saved = False
 
     if dim_utils.is_raster_datacube(data):
-        # this implies embeddings in a regular raster -> save as zarr
         zarr_out_path = result_dir / "result.zarr"
-        data.name = "embeddings"
-        _update_stac_metadata_raster_cube(stac_metadata, data, result_dir)
-        zipped_zarr_path = _save_as_zarr(data, result_dir, zarr_out_path)
+        named_data = data.rename("embeddings")
+        _update_stac_metadata_raster_cube(stac_metadata, named_data, result_dir)
+        zipped_zarr_path = _save_as_zarr(named_data, result_dir, zarr_out_path)
         stac_metadata = _set_stac_embedding_asset_metadata_raster(
             stac_metadata, zipped_zarr_path
         )
