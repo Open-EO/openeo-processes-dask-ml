@@ -2,7 +2,10 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
+import shutil
+import tempfile
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime as Datetime
@@ -298,34 +301,45 @@ def _get_extracted_store(path: str, cache_dir: Path) -> Path:
     return the path to the extracted zarr store. Uses `path` as the ID so
     work is not repeated.
     """
-    # Derive a stable, unique directory name from the full path (the "ID").
     path_id = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
-    zip_stem = Path(urlparse(path).path).stem  # nice human-readable suffix
+    zip_stem = Path(urlparse(path).path).stem
     extract_dir = cache_dir / f"{zip_stem}_{path_id}"
 
-    # If already extracted, reuse it.
+    # Fast path: already extracted and non-empty.
     if extract_dir.exists() and any(extract_dir.iterdir()):
         return _find_store(extract_dir)
 
-    extract_dir.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f".tmp_{path_id}_", dir=cache_dir))
+    staging_dir = tmp_root / "extracted"
+    staging_dir.mkdir()
 
-    if _is_local_path(path):
-        local_zip = Path(path)
-        if not local_zip.is_file():
-            raise FileNotFoundError(f"Local zip not found: {path}")
-        zip_utils.extract_zip_archive(local_zip, extract_dir)
-        # Original local file is left untouched.
-    else:
-        # Remote: download into cache, extract, then delete the downloaded zip.
-        downloaded_zip = cache_dir / f"{path_id}.zip"
-        try:
-            # _download(path, downloaded_zip)
-            # _extract_zip(downloaded_zip, extract_dir)
+    try:
+        if _is_local_path(path):
+            local_zip = Path(path)
+            if not local_zip.is_file():
+                raise FileNotFoundError(f"Local zip not found: {path}")
+            zip_utils.extract_zip_archive(local_zip, staging_dir)
+        else:
+            downloaded_zip = tmp_root / f"{path_id}.zip"
             download_utils.download(path, target_path=downloaded_zip)
-            zip_utils.extract_zip_archive(downloaded_zip, extract_dir)
-        finally:
-            if downloaded_zip.exists():
-                downloaded_zip.unlink()
+            zip_utils.extract_zip_archive(downloaded_zip, staging_dir)
+            downloaded_zip.unlink()
+
+        # Remove an empty leftover directory if one exists from an earlier crash.
+        if extract_dir.exists() and not any(extract_dir.iterdir()):
+            try:
+                extract_dir.rmdir()
+            except OSError:
+                pass
+
+        try:
+            os.replace(staging_dir, extract_dir)
+        except OSError:
+            # Another concurrent worker populated `extract_dir` first.
+            if not (extract_dir.exists() and any(extract_dir.iterdir())):
+                raise
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
     return _find_store(extract_dir)
 
