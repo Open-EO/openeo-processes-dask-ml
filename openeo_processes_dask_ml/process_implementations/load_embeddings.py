@@ -1057,9 +1057,7 @@ def _parse_spatial_extent(
 def _get_collection_asset_media_type(
     collection: pystac.Collection, items: pystac.ItemCollection, asset_name: str
 ) -> str:
-    if collection.item_assets:
-        if asset_name not in collection.item_assets:
-            raise Exception
+    if collection.item_assets and asset_name in collection.item_assets:
         emb_data_format = collection.item_assets[asset_name].media_type
     else:
         # parse from all items
@@ -1074,6 +1072,11 @@ def _get_collection_asset_media_type(
         if not all_same_media_type:
             raise Exception(
                 "The STAC embedding assets are not all of the same data format"
+            )
+
+        if not emb_data_formats:
+            raise Exception(
+                f"Could not figure out media type of embedding asset '{asset_name}'"
             )
 
         emb_data_format = emb_data_formats[0]
