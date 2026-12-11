@@ -871,7 +871,7 @@ def _load_embedding_collection_tif(
     items: pystac.ItemCollection,
     asset_name: str,
     max_workers: int = 16,
-):
+) -> xr.DataArray:
     # 1. Extract metadata + paths first (cheap, keeps ordering)
     loaded = []
     for stac_item in items:
@@ -887,7 +887,12 @@ def _load_embedding_collection_tif(
     for entry, cube in zip(loaded, emb_cubes):
         entry["cube"] = cube
 
-    # 3. Assemble the cube (serial, fast, preserves original order)
+    # 3. Build a lazy NaN-filled template matching the cube's dims, shape, and chunks
+    template = loaded[0]["cube"]
+    fill_dtype = np.result_type(*(e["cube"].dtype for e in loaded), np.float32)
+    empty_cell = xr.full_like(template, np.nan, dtype=fill_dtype)
+
+    # 4. Assemble the sparse (time, geometry) grid
     item_arrays: list[list[xr.DataArray]] = []
     time_coords = []
     geom_coords = []
@@ -900,7 +905,7 @@ def _load_embedding_collection_tif(
         if time not in time_coords:
             time_coords.append(time)
             time_index = len(time_coords) - 1
-            item_arrays.append(len(geom_coords) * [xr.DataArray()])
+            item_arrays.append([empty_cell] * len(geom_coords))
         else:
             time_index = time_coords.index(time)
 
@@ -909,7 +914,7 @@ def _load_embedding_collection_tif(
             geom_coords.append(footprint)
             footprint_index = len(geom_coords) - 1
             for time_step in item_arrays:
-                time_step.append(xr.DataArray())
+                time_step.append(empty_cell)
 
         item_arrays[time_index][footprint_index] = emb_cube
 
