@@ -1026,13 +1026,13 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
 
 
 def _parse_temporal_extent(
-    temporal_extent: TemporalInterval | None, query_params: dict
+    temp_extent: TemporalInterval | None, query_params: dict
 ) -> None:
-    if temporal_extent is None:
+    if temp_extent is None:
         return
 
-    s = str(temporal_extent[0].to_numpy()) if temporal_extent[0] is not None else None
-    e = str(temporal_extent[1].to_numpy()) if temporal_extent[1] is not None else None
+    s = str(temp_extent.start.to_numpy()) if temp_extent.start is not None else None
+    e = str(temp_extent.end.to_numpy()) if temp_extent.end is not None else None
     query_params["datetime"] = [s, e]
 
 
