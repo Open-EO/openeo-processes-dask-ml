@@ -815,7 +815,7 @@ def _load_embedding_item(
 
         # assign time coords if emb_cube does not have them yet
         if "time" not in emb_cube.coords:
-            time_len = len(emb_cube.coords["time"])
+            time_len = emb_cube.sizes["time"]
             if time_len == 1:
                 time_coords = [time]
             elif time_len == 2 and time_start is not None and time_end is not None:
