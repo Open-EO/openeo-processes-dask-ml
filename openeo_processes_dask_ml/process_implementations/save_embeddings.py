@@ -1,6 +1,7 @@
 import json
 import logging
-from datetime import datetime
+import math
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,7 +17,7 @@ import shapely
 import xarray as xr
 import xvec  # xr xvec accessor, do not remove, even if IDE says we dont need it
 from openeo_processes_dask.process_implementations.exceptions import DimensionMissing
-from pyproj import CRS
+from pyproj import CRS, Transformer
 
 from openeo_processes_dask_ml.process_implementations.constants import (
     OPENEO_RESULTS_PATH,
@@ -73,7 +74,8 @@ def _get_stac_item_template(_id: str) -> dict:
 
 
 def _save_as_zarr(datacube: xr.DataArray, result_dir: Path, zarr_dir: Path) -> Path:
-    saved = datacube.to_zarr(zarr_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    saved = datacube.to_zarr(zarr_dir, compute=True)
     zip_path = zip_utils.create_zip_archive(
         result_dir, zarr_dir, "results.zarr.zip", saved
     )
@@ -96,72 +98,82 @@ def _set_stac_spatial_metadata(stac_metadata: dict, bbox: list[float]):
 def _set_stac_spatial_metadata_raster(stac_metadata: dict, datacube: xr.DataArray):
     x_dim, y_dim = dim_utils.get_spatial_dim_names(datacube)
 
-    # todo: convert coords to wgs84
-    xmin = float(min(datacube.coords[x_dim].data))
-    ymin = float(min(datacube.coords[y_dim].data))
-    xmax = float(max(datacube.coords[x_dim].data))
-    ymax = float(max(datacube.coords[y_dim].data))
-    bbox = [xmin, ymin, xmax, ymax]
-    _set_stac_spatial_metadata(stac_metadata, bbox)
+    xmin = float(datacube.coords[x_dim].min())
+    ymin = float(datacube.coords[y_dim].min())
+    xmax = float(datacube.coords[x_dim].max())
+    ymax = float(datacube.coords[y_dim].max())
+
+    crs = (
+        datacube.rio.crs
+        if hasattr(datacube, "rio") and datacube.rio.crs
+        else datacube.attrs.get("crs")
+    )
+    if crs is not None and CRS.from_user_input(crs) != CRS.from_epsg(4326):
+        transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+        xmin, ymin, xmax, ymax = transformer.transform_bounds(xmin, ymin, xmax, ymax)
+
+    _set_stac_spatial_metadata(stac_metadata, [xmin, ymin, xmax, ymax])
 
 
 def _set_stac_time_metadata(stac_metadata: dict, datacube: xr.DataArray):
     try:
         time_dim = dim_utils.get_time_dim_name(datacube)
-        if len(datacube.coords[time_dim]) > 1:
-            tmin = min(datacube.coords[time_dim].data)
-            tmax = max(datacube.coords[time_dim].data)
-            stac_metadata["properties"]["start_datetime"] = str(tmin) + "Z"
-            stac_metadata["properties"]["end_datetime"] = str(tmax) + "Z"
-            del stac_metadata["properties"]["datetime"]
+        time_vals = datacube.coords[time_dim].values
+        if len(time_vals) > 1:
+            tmin = pd.Timestamp(time_vals.min()).isoformat()
+            tmax = pd.Timestamp(time_vals.max()).isoformat()
+            stac_metadata["properties"]["start_datetime"] = tmin
+            stac_metadata["properties"]["end_datetime"] = tmax
+            stac_metadata["properties"].pop("datetime", None)
         else:
-            t = datacube.coords[time_dim].data[0]
-            stac_metadata["properties"]["datetime"] = str(t)
+            t = pd.Timestamp(time_vals[0]).isoformat()
+            stac_metadata["properties"]["datetime"] = t
     except DimensionMissing:
-        dt = str(datetime.now())
-        stac_metadata["properties"]["datetime"] = dt
-        del stac_metadata["properties"]["start_datetime"]
-        del stac_metadata["properties"]["end_datetime"]
+        stac_metadata["properties"]["datetime"] = datetime.now(timezone.utc).isoformat()
+        stac_metadata["properties"].pop("start_datetime", None)
+        stac_metadata["properties"].pop("end_datetime", None)
+
+
+def _get_embedding_metadata(datacube: xr.DataArray) -> tuple[str, list[int]]:
+    emb_dim = dim_utils.get_embedding_dim_name(datacube)
+    patch_dim_options = ["patch", "patch_x", "patch_y"]
+    if any(x in patch_dim_options for x in datacube.dims):
+        emb_type = "chip"
+        if all(x in datacube.dims for x in ("patch_x", "patch_y")):
+            emb_shape = [
+                datacube.sizes["patch_x"],
+                datacube.sizes["patch_y"],
+                datacube.sizes[emb_dim],
+            ]
+        elif "patch" in datacube.dims:
+            emb_shape = [
+                datacube.sizes["patch"],
+                datacube.sizes[emb_dim],
+            ]
+        else:
+            logger.warning("Cannot reliably determine embedding shape")
+            emb_shape = [datacube.sizes[emb_dim]]
+
+    elif dim_utils.is_vector_datacube(datacube):
+        emb_type = "chip"
+        emb_shape = [datacube.sizes[emb_dim]]
+
+    elif dim_utils.is_raster_datacube(datacube):
+        # TODO: distinguish between chip and pixel embs
+        emb_type = "chip"
+        emb_shape = [datacube.sizes[emb_dim]]
+
+    else:
+        emb_type = "UNKNOWN"
+        logger.warning("Cannot reliably determine embedding type and shape")
+        emb_shape = [datacube.sizes[emb_dim]]
+    return emb_type, emb_shape
 
 
 def _set_stac_embedding_metadata(stac_metadata: dict, datacube: xr.DataArray):
-    emb_dim = dim_utils.get_embedding_dim_name(datacube)
-    emb_type = datacube.attrs.get("emb:type")
-    if emb_type is None:
-        patch_dim_options = ["patch", "patch_x", "patch_y"]
-        if any(x in patch_dim_options for x in datacube.dims):
-            emb_type = "chip"
-            if all(x in datacube.dims for x in ("patch_x", "patch_y")):
-                emb_shape = [
-                    datacube.sizes["patch_x"],
-                    datacube.sizes["patch_y"],
-                    datacube.sizes[emb_dim],
-                ]
-            elif "patch" in datacube.dims:
-                emb_shape = [
-                    datacube.sizes["patch"],
-                    datacube.sizes[emb_dim],
-                ]
-            else:
-                logger.warning("Cannot reliably determine embedding shape")
-                emb_shape = [datacube.sizes[emb_dim]]
-
-        elif dim_utils.is_vector_datacube(datacube):
-            emb_type = "chip"
-            emb_shape = [datacube.sizes[emb_dim]]
-
-        elif dim_utils.is_raster_datacube(datacube):
-            # TODO: distinguish between chip and pixel embs
-            emb_type = "chip"
-            emb_shape = [datacube.sizes[emb_dim]]
-
-        else:
-            emb_type = "UNKNOWN"
-            logger.warning("Cannot reliably determine embedding type and shape")
-            emb_shape = [datacube.sizes[emb_dim]]
-
-        stac_metadata["properties"]["emb:type"] = emb_type
-        stac_metadata["properties"]["emb:dimensions"] = emb_shape
+    emb_type, emb_shape = _get_embedding_metadata(datacube)
+    stac_metadata["properties"]["emb:type"] = emb_type
+    stac_metadata["properties"]["emb:dimensions"] = emb_shape
     stac_metadata["properties"]["data_type"] = str(datacube.dtype)
 
 
@@ -183,10 +195,10 @@ def _update_stac_metadata_raster_cube(
 
 def _set_stac_spatial_metadata_vector(stac_metadata: dict, datacube: xr.DataArray):
     geom_dim = dim_utils.get_geometry_dim_name(datacube)
-
-    crs = datacube[geom_dim].attrs.get("crs")
-    to_crs = "EPSG:4326"
-    geoms = gpd.GeoSeries(datacube.coords[geom_dim].values, crs=crs).to_crs(to_crs)
+    crs = _get_crs(datacube, geom_dim)
+    geoms = gpd.GeoSeries(datacube.coords[geom_dim].values, crs=crs)
+    if crs is not None:
+        geoms = geoms.to_crs("EPSG:4326")
 
     bbox = geoms.total_bounds.tolist()
     _set_stac_spatial_metadata(stac_metadata, bbox)
@@ -260,13 +272,20 @@ def _geo_metadata(geoms: np.ndarray, crs: Any, column: str = "geometry") -> dict
     return {"version": "1.1.0", "primary_column": column, "columns": {column: col}}
 
 
+def _emb_metadata(da: xr.DataArray) -> dict:
+    emb_type, emb_shape = _get_embedding_metadata(da)
+    return {"emb:dimensions": emb_shape, "emb_type": emb_type}
+
+
 def _build_emb_column_schema(
     embedding_shape: tuple[int, ...], value_type: pa.DataType, column_name: str
 ) -> pa.Field:
-    dtype: pa.DataType = value_type
-    for dim in reversed(embedding_shape):
-        dtype = pa.list_(dtype, dim)
-    return pa.field(column_name, dtype)
+    # dtype: pa.DataType = value_type
+    # for dim in reversed(embedding_shape):
+    #     dtype = pa.list_(dtype, dim)
+    # return pa.field(column_name, dtype)
+    fixed_size_list_dtype = pa.list_(value_type, math.prod(embedding_shape))
+    return pa.field(column_name, fixed_size_list_dtype)
 
 
 def _build_schema(
@@ -274,20 +293,27 @@ def _build_schema(
     value_type: pa.DataType,
     embedding_shape: tuple[int, ...],
     geo_meta: dict,
+    emb_meta: dict,
 ) -> pa.Schema:
     fields = [pa.field("geometry", pa.binary())]
     fields += [
         _build_emb_column_schema(embedding_shape, value_type, c) for c in columns
     ]
-    return pa.schema(fields, metadata={b"geo": json.dumps(geo_meta).encode()})
+    return pa.schema(
+        fields,
+        metadata={
+            b"geo": json.dumps(geo_meta).encode(),
+            b"emb": json.dumps(emb_meta).encode(),
+        },
+    )
 
 
 def _to_fsl(block: npt.ArrayLike) -> pa.FixedSizeListArray:
-    """Convert an (n, k1, k2, ..., km) array into a nested FixedSizeListArray.
+    """Convert an (n, k1, k2, ..., km) array into a flat FixedSizeListArray.
 
     The result has length ``n``, and each element is a fixed-size list of
-    ``k1`` fixed-size lists of ``k2`` ... of ``km`` scalar values, i.e. the type is
-    ``fixed_size_list(fixed_size_list(..., km), ..., k1)``.
+    ``k1 * k2 * ... * km`` scalar values (the trailing dimensions flattened in
+    C order), i.e. the type is ``fixed_size_list(value, k1 * k2 * ... * km)``.
 
     The values are not copied for primitive dtypes when the input is already
     C-contiguous.
@@ -300,15 +326,14 @@ def _to_fsl(block: npt.ArrayLike) -> pa.FixedSizeListArray:
             f"got shape {contiguous_block.shape}"
         )
 
+    # Number of scalar values per row after flattening the trailing dimensions.
+    list_size = math.prod(contiguous_block.shape[1:])
+
     # Flatten to 1-D (a view, since the array is contiguous) and wrap in Arrow.
-    nested_array = pa.array(contiguous_block.reshape(-1))
+    values = pa.array(contiguous_block.reshape(-1))
 
-    # Wrap from the innermost dimension outward: km, ..., k2, k1.
-    # The leading dimension n becomes the length of the outermost array.
-    for list_size in reversed(contiguous_block.shape[1:]):
-        nested_array = pa.FixedSizeListArray.from_arrays(nested_array, list_size)
-
-    return nested_array
+    # A single level of wrapping: each row becomes one flat fixed-size list.
+    return pa.FixedSizeListArray.from_arrays(values, list_size)
 
 
 def _blocks_to_table(
@@ -337,36 +362,41 @@ def _write_vector_cube_parquet(
             raise ValueError(f"Missing required dimension {dim!r}; dims={da.dims}")
 
     ordered_patch_emb_dims = {"patch_x", "patch_y"}
-    unordere_patch_emb_dim = "patch"
+    unordered_patch_emb_dim = "patch"
 
     extra = set(da.dims) - {
         geom_dim,
         emb_dim,
         time_dim,
         *ordered_patch_emb_dims,
-        unordere_patch_emb_dim,
+        unordered_patch_emb_dim,
     }
     if extra:
         raise ValueError(f"Unexpected extra dimension(s): {sorted(extra)}")
 
-    has_ordered_patch_embs = (
-        True if all([p in da.dims for p in ordered_patch_emb_dims]) else False
-    )
-    has_unordered_patch_embs = True if unordere_patch_emb_dim in da.dims else False
+    present_ordered = ordered_patch_emb_dims.intersection(da.dims)
+    if present_ordered and present_ordered != ordered_patch_emb_dims:
+        raise ValueError(
+            f"Incomplete ordered patch dimensions: found {sorted(present_ordered)}, "
+            f"expected both {sorted(ordered_patch_emb_dims)}."
+        )
+
+    has_ordered_patch_embs = present_ordered == ordered_patch_emb_dims
+    has_unordered_patch_embs = unordered_patch_emb_dim in da.dims
     has_time = time_dim is not None and time_dim in da.dims
 
     if has_ordered_patch_embs and has_unordered_patch_embs:
         raise NotImplementedError(
             f"Unsupported embedding data cube: "
             f"Cube must contain either {ordered_patch_emb_dims} or "
-            f"{unordere_patch_emb_dim}.\n"
+            f"{unordered_patch_emb_dim}.\n"
             f"The given cube contains all three."
         )
 
     if has_ordered_patch_embs:  # has patch_x, patch_y and embedding dimensions
         emb_dims = ("patch_x", "patch_y", emb_dim)
     elif has_unordered_patch_embs:  # has patch and embedding dimensions
-        emb_dims = (unordere_patch_emb_dim, emb_dim)
+        emb_dims = (unordered_patch_emb_dim, emb_dim)
     else:  # only contains "embedding" dimension
         emb_dims = (emb_dim,)
 
@@ -375,10 +405,16 @@ def _write_vector_cube_parquet(
         da = da.transpose(*order)
 
     # check if all emb_dims are in the same chunk
-    is_split = any(len(da.chunks[da.get_axis_num(dim)]) > 1 for dim in emb_dims)
-    if is_split:
-        new_chunks = {dim: -1 for dim in emb_dims}
-        da = da.chunk(new_chunks)
+    if not da.chunks:
+        # Eager NumPy array: chunk along geometry, keep embedding dims unchunked
+        chunk_spec = {geom_dim: "auto", **{dim: -1 for dim in emb_dims}}
+        if time_dim is not None and time_dim in da.dims:
+            chunk_spec[time_dim] = 1
+        da = da.chunk(chunk_spec)
+    else:
+        is_split = any(len(da.chunks[da.get_axis_num(dim)]) > 1 for dim in emb_dims)
+        if is_split:
+            da = da.chunk({dim: -1 for dim in emb_dims})
 
     geoms = np.asarray(da[geom_dim].values, dtype=object)
     crs = _get_crs(da, geom_dim)
@@ -396,6 +432,7 @@ def _write_vector_cube_parquet(
         pa.from_numpy_dtype(da.dtype),
         emb_shape,
         _geo_metadata(geoms, crs),
+        _emb_metadata(da),
     )
 
     if has_time:
@@ -479,30 +516,21 @@ def _save_metadata_file(stac_metadata: dict, metadata_path: Path) -> bool:
 
 
 def save_embeddings(data: xr.DataArray) -> bool:
-    # you can call this method form your project-specific save-results process
-    # if this method returns True, saving was successful, you can skip your own save-result code
-    # if it returns False, saving was unsuccessful (i.e. no embeddings DC) and you can run your own save-result code
-
-    if "embedding" not in data.dims:
-        raise DimensionMissing(
-            "Datacube does not contain an embedding dimension. It therefore can not "
-            "be used in the save_embeddings process"
-        )
+    # Raises DimensionMissing if no valid embedding dimension exists
+    dim_utils.get_embedding_dim_name(data)
 
     _id = str(uuid4())
     result_dir = Path(OPENEO_RESULTS_PATH) / _id
     metadata_path = result_dir / "result.json"
 
     stac_metadata = _get_stac_item_template(_id)
-
     data_saved = False
 
     if dim_utils.is_raster_datacube(data):
-        # this implies embeddings in a regular raster -> save as zarr
         zarr_out_path = result_dir / "result.zarr"
-        data.name = "embeddings"
-        _update_stac_metadata_raster_cube(stac_metadata, data, result_dir)
-        zipped_zarr_path = _save_as_zarr(data, result_dir, zarr_out_path)
+        named_data = data.rename("embeddings")
+        _update_stac_metadata_raster_cube(stac_metadata, named_data, result_dir)
+        zipped_zarr_path = _save_as_zarr(named_data, result_dir, zarr_out_path)
         stac_metadata = _set_stac_embedding_asset_metadata_raster(
             stac_metadata, zipped_zarr_path
         )

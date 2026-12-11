@@ -18,12 +18,10 @@ interactions:
         image from which this embedding was computed."}],"assets":{"embeddings":{"href":"tests/data/embeddings.parquet","type":"application/vnd.apache.parquet","roles":["embedding"],"title":"AEF
         embeddings"}},"geometry":{"type":"Polygon","coordinates":[[[7.61376797,51.94925032],[7.61376797,51.959129],[7.62883032,51.959129],[7.62883032,51.94925032],[7.61376797,51.94925032]]]},"collection":"terramind_embeddings","properties":{"gsd":10,"title":"Terramind
         Embedding","datetime":"2025-01-01T00:00:00","licensing":" CC-BY 4.0","description":"Terramind
-        embedding from Sentinel-2-L2A imagery."},"stac_version":"1.1.0","stac_extensions":[]}'
+        embedding from Sentinel-2-L2A imagery."},"stac_version":"1.1.0","stac_extensions":["https://stac-extensions.github.io/embeddings/v0.0.1/schema.json"]}'
     headers:
       content-encoding:
       - br
-      content-length:
-      - '596'
       content-type:
       - application/geo+json
       date:

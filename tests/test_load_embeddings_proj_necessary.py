@@ -2,8 +2,11 @@ import json
 from datetime import datetime, timezone
 from unittest import mock
 
+import pyproj
 import pystac
 import pytest
+from fsspec.core import url_to_fs
+from openeo_processes_dask.process_implementations.exceptions import OpenEOException
 
 # --- ADJUST THIS IMPORT to point at your module -----------------------------
 from openeo_processes_dask_ml.process_implementations.load_embeddings import (
@@ -14,6 +17,9 @@ from openeo_processes_dask_ml.process_implementations.load_embeddings import (
 
 PROJ_EXT_URI = "https://stac-extensions.github.io/projection/v2.0.0/schema.json"
 ASSET_NAME = "data"
+
+CRS_4326 = pyproj.CRS.from_epsg(4326).to_json_dict()
+CRS_3857 = pyproj.CRS.from_epsg(3857).to_json_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -101,14 +107,21 @@ class FakeParquetMetadata:
             self.metadata = {b"pandas": b"{}"}
 
 
-def patch_read_metadata(href_to_crs, non_geo_hrefs=()):
-    """Return a mock side_effect for pyarrow.parquet.read_metadata that maps
-    an href to a FakeParquetMetadata."""
+def _strip_fs_scheme(uri: str) -> str:
+    for prefix in ("s3://", "gs://", "file://"):
+        if uri.startswith(prefix):
+            return uri[len(prefix) :]
+    return uri
 
-    def _side_effect(href, *args, **kwargs):
-        if href in non_geo_hrefs:
+
+def patch_read_metadata(href_to_crs, non_geo_hrefs=()):
+    normalized_crs = {url_to_fs(k)[1]: v for k, v in href_to_crs.items()}
+    normalized_non_geo = {url_to_fs(h)[1] for h in non_geo_hrefs}
+
+    def _side_effect(fpath, *args, **kwargs):
+        if fpath in normalized_non_geo:
             return FakeParquetMetadata(None, is_geoparquet=False)
-        return FakeParquetMetadata(href_to_crs[href], is_geoparquet=True)
+        return FakeParquetMetadata(normalized_crs[fpath], is_geoparquet=True)
 
     return _side_effect
 
@@ -193,10 +206,9 @@ class TestStep3GeoparquetCRS:
                 make_item("b", asset_href="s3://b/b.parquet"),
             ]
         )
-        crs = {"type": "name", "properties": {"name": "EPSG:4326"}}
         href_to_crs = {
-            "s3://b/a.parquet": crs,
-            "s3://b/b.parquet": crs,
+            "s3://b/a.parquet": CRS_4326,
+            "s3://b/b.parquet": CRS_4326,
         }
         with mock.patch(
             "pyarrow.parquet.read_schema",
@@ -215,14 +227,8 @@ class TestStep3GeoparquetCRS:
             ]
         )
         href_to_crs = {
-            "s3://b/a.parquet": {
-                "type": "name",
-                "properties": {"name": "EPSG:4326"},
-            },
-            "s3://b/b.parquet": {
-                "type": "name",
-                "properties": {"name": "EPSG:3857"},
-            },
+            "s3://b/a.parquet": CRS_4326,
+            "s3://b/b.parquet": CRS_3857,
         }
         with mock.patch(
             "pyarrow.parquet.read_schema",
@@ -241,10 +247,7 @@ class TestStep3GeoparquetCRS:
             ]
         )
         href_to_crs = {
-            "s3://b/a.parquet": {
-                "type": "name",
-                "properties": {"name": "EPSG:4326"},
-            }
+            "s3://b/a.parquet": CRS_4326,
         }
         with mock.patch(
             "pyarrow.parquet.read_schema",
@@ -252,7 +255,7 @@ class TestStep3GeoparquetCRS:
                 href_to_crs, non_geo_hrefs=("s3://b/plain.parquet",)
             ),
         ):
-            with pytest.raises(Exception, match="[Nn]on-?[Gg]eoparquet"):
+            with pytest.raises(OpenEOException, match=r"(?i)non-?geoparquet"):
                 _proj_necessary(collection, items, ASSET_NAME)
 
 
@@ -265,10 +268,7 @@ class TestEdgeCases:
         collection = make_collection()
         items = make_item_collection([make_item("a", asset_href="s3://b/a.parquet")])
         href_to_crs = {
-            "s3://b/a.parquet": {
-                "type": "name",
-                "properties": {"name": "EPSG:4326"},
-            }
+            "s3://b/a.parquet": CRS_4326,
         }
         with mock.patch(
             "pyarrow.parquet.read_schema",
@@ -286,10 +286,9 @@ class TestEdgeCases:
                 make_item("b", asset_href="s3://b/b.parquet"),  # no proj:code
             ]
         )
-        crs = {"type": "name", "properties": {"name": "EPSG:4326"}}
         href_to_crs = {
-            "s3://b/a.parquet": crs,
-            "s3://b/b.parquet": crs,
+            "s3://b/a.parquet": CRS_4326,
+            "s3://b/b.parquet": CRS_4326,
         }
         with mock.patch(
             "pyarrow.parquet.read_schema",
