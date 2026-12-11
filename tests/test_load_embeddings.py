@@ -457,7 +457,7 @@ def test_crs_of():
     path = "tests/data/embeddings.parquet"
     s = _crs_of(path)
     assert s is not None
-    assert isinstance(s, str)
+    assert isinstance(s, pyproj.CRS)
 
     path = "tests/data/non-geoparquet.parquet"
     with pytest.raises(Exception):

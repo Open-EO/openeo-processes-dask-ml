@@ -167,37 +167,23 @@ def _snap_slice_to_chunks(
 def _load_zarr(
     path: str, bbox: BoundingBox | None, temporal_extent: TemporalInterval | None
 ) -> xr.DataArray:
-    """
-    Load a zarr store into an xarray.DataArray.
-
-    The `path` may point to a local file or a remote URL. If it ends in
-    ".zip" the archive is (downloaded and) extracted into the cache dir
-    (``constants.DATA_CACHE_DIR``). The `path` acts as a stable ID: if the
-    corresponding extracted store already exists in the cache it is reused
-    without re-downloading or re-extracting.
-    """
     cache_dir = Path(constants.DATA_CACHE_DIR)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if zip_utils.is_zip(path):
         store_path = _get_extracted_store(path, cache_dir)
     else:
-        # Not a zip: open directly (local path or remote store).
         store_path = path
 
     ds = zarr_utils.open_zarr_auto(store_path)
 
     # inspect for CRS:
     crs = ds.rio.crs
-    if crs is not None:
-        if "spatial_ref" not in ds.coords:
-            ds.rio.write_crs(crs, inplace=True)
-    else:
+    if crs is None:
         x_dim, y_dim = dim_utils.get_spatial_dim_names(ds)
         x_coords = ds.coords[x_dim].values
         y_coords = ds.coords[y_dim].values
 
-        # check if x and y coords could be WGS-84 geogrpahic coords
         x_is_between = np.all((x_coords >= -181) & (x_coords <= 181))
         y_is_between = np.all((y_coords >= -91) & (y_coords <= 91))
 
@@ -205,10 +191,9 @@ def _load_zarr(
             logger.warning(
                 "Could not detect a CRS in the zarr store. Assuming EPSG:4326"
             )
-            crs = None
-            ds.rio.write_crs("EPSG:4326", inplace=True)
+            crs = pyproj.CRS.from_epsg(4326)
         else:
-            raise Exception("Could not determine CRS of data in zarr store.")
+            raise OpenEOException("Could not determine CRS of data in zarr store.")
 
     data_vars = list(ds.data_vars)
     if len(data_vars) == 1:
@@ -224,21 +209,17 @@ def _load_zarr(
         )
 
     embedding_datacube = ds[var_name]
-
     preferred_chunks = embedding_datacube.encoding.get("preferred_chunks")
-    # e.g. {'time': 1, 'band': 64, 'y': 256, 'x': 256}
 
-    # rename band dimension to embedding dimension
     try:
         band_dim = dim_utils.get_band_dim_name(embedding_datacube)
         embedding_datacube = embedding_datacube.rename({band_dim: "embedding"})
         if preferred_chunks and band_dim in preferred_chunks:
-            preferred_chunks["embedding"] = preferred_chunks[band_dim]
-            del preferred_chunks[band_dim]
+            preferred_chunks = dict(preferred_chunks)
+            preferred_chunks["embedding"] = preferred_chunks.pop(band_dim)
     except DimensionMissing:
         pass
 
-    # make proper temporal dimension
     try:
         time_dim = dim_utils.get_time_dim_name(embedding_datacube)
     except DimensionMissing:
@@ -249,35 +230,24 @@ def _load_zarr(
 
         if not np.issubdtype(time_dim_dtype, np.datetime64):
             if np.issubdtype(time_dim_dtype, np.integer) and max(time_coords) < 3000:
-                # if temp dim is type int and below 3000, we assume they are years
                 new_time_coords = pd.to_datetime(time_coords, format="%Y")
             elif np.issubdtype(time_dim_dtype, np.integer) and max(time_coords) >= 3000:
-                # if temp dim is type int and above 3000, we assume unix epochs
-                # i.e. seconds since Jan 1, 1970
                 new_time_coords = pd.to_datetime(time_coords, unit="s")
             else:
                 raise NotImplementedError(
-                    f"No time decodeing implemented for temporal dimension of"
+                    f"No time decoding implemented for temporal dimension of"
                     f" dtype {time_dim_dtype}"
                 )
             embedding_datacube = embedding_datacube.assign_coords(
                 {time_dim: new_time_coords}
             )
 
-    # todo: prevent loading huge zarr stores without bbox
-
     if bbox is not None:
-        if crs is not None:
-            crs_str = crs.to_string()
-        else:
-            crs_str = "EPSG:4326"
-
-        bbox_reproj = _reproject_bbox(bbox, target_crs=crs_str)
-        x_start, x_end = bbox_reproj.east, bbox_reproj.west
+        bbox_reproj = _reproject_bbox(bbox, target_crs=crs.to_string())
+        x_start, x_end = bbox_reproj.west, bbox_reproj.east
         y_start, y_end = bbox_reproj.south, bbox_reproj.north
 
         x_coord_name, y_coord_name = dim_utils.get_spatial_dim_names(embedding_datacube)
-
         x_coord_values = embedding_datacube.coords[x_coord_name].values
         y_coord_values = embedding_datacube.coords[y_coord_name].values
 
@@ -286,8 +256,6 @@ def _load_zarr(
 
         if x_slice is None or y_slice is None:
             raise ValueError("Bounding box does not intersect the datacube")
-
-        # --- Snap slices to chunk boundaries ---
 
         if preferred_chunks:
             x_dim = embedding_datacube[x_coord_name].dims[0]
@@ -303,7 +271,6 @@ def _load_zarr(
                 embedding_datacube.sizes[y_dim],
                 preferred_chunks.get(y_dim),
             )
-        # --------------------------------------------
 
         embedding_datacube = embedding_datacube.isel(
             {x_coord_name: x_slice, y_coord_name: y_slice}
@@ -312,23 +279,18 @@ def _load_zarr(
     if temporal_extent is not None and time_dim is not None:
         t_start = temporal_extent.start.to_numpy()
         t_end = temporal_extent.end.to_numpy()
-
-        # 1-D time coord is tiny -> pull it into memory (this is cheap)
         time_vals = np.asarray(embedding_datacube.coords[time_dim].values)
-
-        # boolean mask for the requested range, then integer positions
         mask = (time_vals >= t_start) & (time_vals <= t_end)
         idx = np.flatnonzero(mask)
         embedding_datacube = embedding_datacube.isel({time_dim: idx})
 
     if preferred_chunks:
         embedding_datacube = embedding_datacube.chunk(preferred_chunks)
-        # drop shard encoding to not cause problems further down the line
         embedding_datacube.encoding.pop("shards", None)
     else:
         embedding_datacube = embedding_datacube.chunk()
 
-    return embedding_datacube.chunk()
+    return embedding_datacube.rio.write_crs(crs)
 
 
 def _get_extracted_store(path: str, cache_dir: Path) -> Path:
@@ -805,7 +767,7 @@ def _load_embedding_item(
         footprint = shapely.from_geojson(json.dumps(stac_item.geometry))
         emb_cube = _load_tiff(path)
         emb_cube = emb_cube.expand_dims({"geometry": [footprint], "time": [time]})
-
+        emb_cube = emb_cube.xvec.set_geom_indexes("geometry", crs="EPSG:4326")
         return emb_cube
 
     # parquet file:
@@ -921,16 +883,16 @@ def _load_embedding_collection_tif(
     return _construct_embedding_vector_cube(item_arrays, geom_coords, time_coords)
 
 
-def _crs_of(href: str) -> str:
-    """Extract the CRS (as a stable string) from a geoparquet file's 'geo' metadata."""
-    schema = pq.read_schema(href)
+def _crs_of(href: str) -> pyproj.CRS:
+    """Extract the CRS from a GeoParquet file's 'geo' metadata."""
+    fs, fpath = url_to_fs(href)
+    schema = pq.read_schema(fpath, filesystem=fs)
     meta = schema.metadata or {}
     if b"geo" not in meta:
-        raise Exception("Non-Geoparquet files were encountered.")
+        raise OpenEOException("Non-GeoParquet files were encountered.")
     geo = json.loads(meta[b"geo"])
-    col = geo["columns"][geo.get("primary_column", "geometry")]
-    # crs may be absent (defaults to OGC:CRS84), a dict (PROJJSON) or a string
-    return json.dumps(col.get("crs"), sort_keys=True)
+    col_name = geo.get("primary_column", "geometry")
+    return _geoparquet_file_crs(geo["columns"][col_name])
 
 
 def _proj_necessary(
@@ -966,8 +928,66 @@ def _proj_necessary(
     return len(crs_values) != 1
 
 
+def _resolve_collection_crs(
+    collection: pystac.Collection,
+    items: pystac.ItemCollection,
+    asset_name: str,
+) -> tuple[pyproj.CRS, bool]:
+    """
+    Determine the target CRS for a GeoParquet collection and whether items must
+    be reprojected to EPSG:4326.
+
+    Returns (target_crs, to_epsg_4326).
+    """
+    PROJ_CODE = "proj:code"
+    wgs84 = pyproj.CRS.from_epsg(4326)
+
+    # --- Step 1: collection-level proj:code ---
+    coll_code = (collection.extra_fields or {}).get(PROJ_CODE)
+    if isinstance(coll_code, str):
+        return pyproj.CRS.from_user_input(coll_code), False
+
+    summaries = collection.summaries.to_dict() if collection.summaries else {}
+    summary_codes = summaries.get(PROJ_CODE)
+    if isinstance(summary_codes, list):
+        if len(summary_codes) == 1:
+            return pyproj.CRS.from_user_input(summary_codes[0]), False
+        if len(summary_codes) > 1:
+            return wgs84, True
+
+    # --- Step 2: item-level proj:code ---
+    item_codes = []
+    for item in items:
+        if PROJ_CODE not in item.properties:
+            item_codes = None
+            break
+        item_codes.append(pyproj.CRS.from_user_input(item.properties[PROJ_CODE]))
+
+    if item_codes:
+        first = item_codes[0]
+        if all(c.equals(first, ignore_axis_order=True) for c in item_codes[1:]):
+            return first, False
+        return wgs84, True
+
+    # --- Step 3: inspect GeoParquet CRS across items ---
+    file_crss = []
+    for item in items:
+        asset = item.assets.get(asset_name)
+        if asset is None:
+            raise OpenEOException(
+                f"Asset '{asset_name}' missing from STAC item '{item.id}'."
+            )
+        file_crss.append(_crs_of(asset.href))
+
+    first = file_crss[0]
+    if all(c.equals(first, ignore_axis_order=True) for c in file_crss[1:]):
+        return first, False
+
+    return wgs84, True
+
+
 def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
-    to_epsg_4326 = _proj_necessary(collection, items, asset_name)
+    target_crs, to_epsg_4326 = _resolve_collection_crs(collection, items, asset_name)
 
     def _load(item):
         cube = _load_embedding_item(item, asset_name, bbox, None, to_epsg_4326)
@@ -981,7 +1001,10 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
     # Materialise everything in ONE parallel compute (not N sequential persists)
     cubes = dask.compute(*cubes)
 
-    geom_index = GeometrySpatialHash(tolerance=1e-5)
+    # ~1.1 m in degrees for geographic CRS; 1 cm in linear units for projected CRS
+    tol = 1e-5 if target_crs.is_geographic else 1e-2
+    geom_index = GeometrySpatialHash(tolerance=tol)
+
     time_set, meta = set(), []
     for item, cube in zip(items, cubes):
         if "time" in cube.coords:
@@ -1001,9 +1024,7 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
     sample = meta[0][2]
     trailing_dims = sample.dims[2:]
     trailing_shape = sample.shape[2:]
-    dtype = np.result_type(
-        sample.dtype, np.float32
-    )  # need a NaN-capable dtype for gaps
+    dtype = np.result_type(sample.dtype, np.float32)
 
     out = np.full(
         (len(time_coords), len(geom_coords), *trailing_shape), np.nan, dtype=dtype
@@ -1012,16 +1033,14 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
     for times, g_idx, cube in meta:
         t_idx = np.array([t_lookup[t] for t in times])
         vals = cube.transpose("time", "geometry", *trailing_dims).values
-        out[t_idx[:, None], g_idx[None, :]] = vals  # one vectorised scatter per item
+        out[t_idx[:, None], g_idx[None, :]] = vals
 
-    data = da.from_array(
-        out, chunks={0: 1, 1: 10_000}
-    )  # sane chunks for downstream ops
+    data = da.from_array(out, chunks={0: 1, 1: 10_000})
     result = xr.DataArray(
         data,
         dims=("time", "geometry", *trailing_dims),
         coords={"time": time_coords, "geometry": geom_coords},
-    ).xvec.set_geom_indexes("geometry", crs="EPSG:4326")
+    ).xvec.set_geom_indexes("geometry", crs=target_crs)
     return result
 
 
@@ -1043,15 +1062,15 @@ def _parse_spatial_extent(
         raise NotImplementedError("Spatial extent is needed")
 
     try:
-        bbox = [
-            spatial_extent.west,
-            spatial_extent.south,
-            spatial_extent.east,
-            spatial_extent.north,
+        bbox_wgs84 = _reproject_bbox(spatial_extent, target_crs="EPSG:4326")
+        query_params["bbox"] = [
+            bbox_wgs84.west,
+            bbox_wgs84.south,
+            bbox_wgs84.east,
+            bbox_wgs84.north,
         ]
-        query_params["bbox"] = bbox
     except Exception as e:
-        raise Exception(f"Unable to parse the provided spatial extent: {e}")
+        raise OpenEOException(f"Unable to parse the provided spatial extent: {e}")
 
 
 def _get_collection_asset_media_type(
