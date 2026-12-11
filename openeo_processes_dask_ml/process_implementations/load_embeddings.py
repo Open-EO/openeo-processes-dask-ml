@@ -760,7 +760,7 @@ def _load_parquet_item(
     try:
         time_coords = [np.datetime64(x.split("_")[1], "s") for x in embedding_col_names]
         emb_cube_coords["time"] = time_coords
-    except IndexError, ValueError:
+    except (IndexError, ValueError):
         pass
 
     # infer dimensions based on embedding shape
