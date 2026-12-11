@@ -232,8 +232,9 @@ def _load_zarr(
     try:
         band_dim = dim_utils.get_band_dim_name(embedding_datacube)
         embedding_datacube = embedding_datacube.rename({band_dim: "embedding"})
-        preferred_chunks["embedding"] = preferred_chunks[band_dim]
-        del preferred_chunks[band_dim]
+        if preferred_chunks and band_dim in preferred_chunks:
+            preferred_chunks["embedding"] = preferred_chunks[band_dim]
+            del preferred_chunks[band_dim]
     except DimensionMissing:
         pass
 
