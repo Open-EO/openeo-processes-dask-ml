@@ -971,7 +971,7 @@ def _proj_necessary(
     for item in items:
         asset = item.assets.get(asset_name)
         if asset is None:
-            raise Exception("Non-Geoparquet files were encountered.")
+            raise OpenEOException("Non-Geoparquet files were encountered.")
         crs_values.add(_crs_of(asset.href))
 
     return len(crs_values) != 1
