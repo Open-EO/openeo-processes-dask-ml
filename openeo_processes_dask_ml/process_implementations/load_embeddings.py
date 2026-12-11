@@ -10,7 +10,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import dask
-import dask_geopandas
 import fsspec
 import geopandas as gpd
 import numpy as np
@@ -26,7 +25,6 @@ import shapely
 import xarray as xr
 import xvec  # dont remove (even if your IDE says it is unused)
 from dask import array as da
-from dask.delayed import delayed
 from fsspec.core import url_to_fs
 from numpy.typing import NDArray
 from openeo_pg_parser_networkx.pg_schema import BoundingBox, TemporalInterval
@@ -286,6 +284,7 @@ def _load_zarr(
 
     if preferred_chunks:
         embedding_datacube = embedding_datacube.chunk(preferred_chunks)
+        # drop shard encoding to not cause problems further down the line
         embedding_datacube.encoding.pop("shards", None)
     else:
         embedding_datacube = embedding_datacube.chunk()
@@ -487,6 +486,37 @@ def _covering_bbox_filter(
     )
 
 
+@dask.delayed
+def _read_geoparquet_embeddings(
+    fpath: str,
+    fs: fsspec.AbstractFileSystem,
+    embedding_col_names: list[str],
+    filters: pc.Expression | None,
+    row_mask: NDArray[np.bool_] | None,
+    emb_col_shape: tuple[int, ...],
+    actual_emb_shape: tuple[int, ...],
+    emb_dtype: np.dtype,
+) -> np.ndarray:
+    table = pq.read_table(
+        fpath,
+        filesystem=fs,
+        columns=embedding_col_names,
+        filters=filters,
+    )
+    if row_mask is not None:
+        table = table.filter(pa.array(row_mask))
+
+    return np.stack(
+        [
+            _fixed_size_list_to_numpy(
+                table.column(c), emb_col_shape, actual_emb_shape, emb_dtype
+            )
+            for c in embedding_col_names
+        ],
+        axis=0,
+    )
+
+
 def _prepare_geoparquet(
     path: str,
     bbox: BoundingBox | None,
@@ -496,13 +526,17 @@ def _prepare_geoparquet(
     actual_emb_shape: tuple[int, ...],
     emb_dtype: np.dtype,
     to_epsg_4326: bool = False,
+    fs: fsspec.AbstractFileSystem | None = None,
+    fpath: str | None = None,
+    col_meta: dict | None = None,
 ) -> tuple[NDArray[shapely.Geometry], da.Array]:
-    fs, fpath = url_to_fs(path)  # works for local paths, s3://, https://, ...
+    if fs is None or fpath is None:
+        fs, fpath = url_to_fs(path)
 
-    # --- metadata -------------------------------------------------------------
-    schema = pq.read_schema(fpath, filesystem=fs)
-    geo_meta = json.loads(schema.metadata[b"geo"])
-    col_meta = geo_meta["columns"][geom_column_name]
+    if col_meta is None:
+        schema = pq.read_schema(fpath, filesystem=fs)
+        geo_meta = json.loads(schema.metadata[b"geo"])
+        col_meta = geo_meta["columns"][geom_column_name]
 
     encoding = col_meta.get("encoding", "WKB")
     if encoding.upper() != "WKB":
@@ -515,32 +549,29 @@ def _prepare_geoparquet(
     bbox_geom = None
     filters = None
     if bbox is not None:
-        bbox_geom = _bbox_polygon_in_crs(bbox, file_crs)  # exact footprint
-        xmin, ymin, xmax, ymax = bbox_geom.bounds  # envelope: coarse filter only
+        bbox_geom = _bbox_polygon_in_crs(bbox, file_crs)
+        xmin, ymin, xmax, ymax = bbox_geom.bounds
         filters = _covering_bbox_filter(col_meta, xmin, ymin, xmax, ymax)
 
-    # --- single read: only the required columns, row groups pruned if possible
-    table = pq.read_table(
+    # --- read only the geometry column eagerly for spatial indexing --------
+    geom_table = pq.read_table(
         fpath,
         filesystem=fs,
-        columns=[geom_column_name, *embedding_col_names],
+        columns=[geom_column_name],
         filters=filters,
     )
-
-    # --- geometries: vectorised WKB decoding ----------------------------------
     geoms = shapely.from_wkb(
-        table.column(geom_column_name).to_numpy(zero_copy_only=False)
+        geom_table.column(geom_column_name).to_numpy(zero_copy_only=False)
     )
 
-    # --- exact spatial refinement (same semantics as sjoin "intersects") ---
+    row_mask: NDArray[np.bool_] | None = None
     if bbox_geom is not None:
         shapely.prepare(bbox_geom)
         mask = shapely.intersects(bbox_geom, geoms)
         if not mask.all():
-            table = table.filter(pa.array(mask))
+            row_mask = mask
             geoms = geoms[mask]
 
-    # --- reprojection: vectorised via pyproj, no GeoDataFrame needed ----------
     if to_epsg_4326 and not file_crs.equals(
         pyproj.CRS.from_epsg(4326), ignore_axis_order=True
     ):
@@ -549,23 +580,33 @@ def _prepare_geoparquet(
 
     geoms = shapely.normalize(geoms)
 
-    # --- embeddings: Arrow buffers -> numpy, no per-row Python ---------------
-    emb = np.stack(
-        [
-            _fixed_size_list_to_numpy(
-                table.column(c), emb_col_shape, actual_emb_shape, emb_dtype
-            )
-            for c in embedding_col_names
-        ],
-        axis=0,
-    )  # (n_embedding_cols, n_rows, *emb_shape)
-
+    # --- lazy embedding array backed by delayed Parquet column read --------
     emb_dim_count = (
         len(actual_emb_shape) if actual_emb_shape is not None else len(emb_col_shape)
     )
+    out_shape = (len(embedding_col_names), len(geoms), *actual_emb_shape)
 
-    # wrap with sensible chunks: all time-columns together, rows auto-chunked
-    embedding_array = da.from_array(emb, chunks=(-1, "auto", *(-1,) * emb_dim_count))
+    if len(geoms) == 0:
+        embedding_array = da.empty(
+            out_shape,
+            dtype=emb_dtype,
+            chunks=(-1, 0, *(-1,) * emb_dim_count),
+        )
+    else:
+        delayed_emb = _read_geoparquet_embeddings(
+            fpath=fpath,
+            fs=fs,
+            embedding_col_names=embedding_col_names,
+            filters=filters,
+            row_mask=row_mask,
+            emb_col_shape=emb_col_shape,
+            actual_emb_shape=actual_emb_shape,
+            emb_dtype=emb_dtype,
+        )
+        embedding_array = da.from_delayed(
+            delayed_emb, shape=out_shape, dtype=emb_dtype
+        ).rechunk((-1, "auto", *(-1,) * emb_dim_count))
+
     return geoms, embedding_array
 
 
@@ -667,28 +708,24 @@ def _get_parquet_embedding_shape_and_dtype(
 def _load_parquet_item(
     path: str, bbox: BoundingBox | None, to_epsg_4326: bool = False
 ) -> xr.DataArray:
-    with fsspec.open(path, "rb") as file:
-        parquet_schema = pq.read_schema(file)
+    fs, fpath = url_to_fs(path)
+    parquet_schema = pq.read_schema(fpath, filesystem=fs)
     embedding_col_names = _get_parquet_embedding_column_names(parquet_schema)
-
-    # we have already asserted that all embedding columns are same shape and dtype
 
     emb_col_type = parquet_schema.field(embedding_col_names[0]).type
     emb_col_shape, emb_dtype = _get_parquet_embedding_shape_and_dtype(emb_col_type)
 
-    # get geometry column name
     geo_metadata_bytes = parquet_schema.metadata.get(b"geo")
     if geo_metadata_bytes:
-        # Parse JSON bytes
         geo_metadata = json.loads(geo_metadata_bytes.decode("utf-8"))
-
-        # Get the primary geometry column name
         geom_column_name = geo_metadata.get("primary_column")
     else:
-        raise Exception(
-            "The provided parquet parquet file is not a valid GeoParquet, as no 'geo' "
+        raise OpenEOException(
+            "The provided parquet file is not a valid GeoParquet, as no 'geo' "
             "metadata could be found."
         )
+
+    col_meta = geo_metadata["columns"][geom_column_name]
 
     actual_emb_shape = emb_col_shape
     emb_metadata_bytes = parquet_schema.metadata.get(b"emb")
@@ -700,22 +737,21 @@ def _load_parquet_item(
         ):
             actual_emb_shape = tuple(emb_metadata_shape)
 
-    if to_epsg_4326:
-        crs = "EPSG:4326"
-    else:
-        # crs = pyproj.CRS.from_json_dict(geo_metadata["columns"]["geometry"]["crs"])
-        crs = _geoparquet_file_crs(geo_metadata["columns"][geom_column_name])
+    crs = "EPSG:4326" if to_epsg_4326 else _geoparquet_file_crs(col_meta)
 
     emb_cube_coords = {}
     geom_coords, emb_values = _prepare_geoparquet(
-        path,
-        bbox,
-        geom_column_name,
-        embedding_col_names,
-        emb_col_shape,
-        actual_emb_shape,
-        emb_dtype,
-        to_epsg_4326,
+        path=path,
+        bbox=bbox,
+        geom_column_name=geom_column_name,
+        embedding_col_names=embedding_col_names,
+        emb_col_shape=emb_col_shape,
+        actual_emb_shape=actual_emb_shape,
+        emb_dtype=emb_dtype,
+        to_epsg_4326=to_epsg_4326,
+        fs=fs,
+        fpath=fpath,
+        col_meta=col_meta,
     )
 
     emb_cube_coords["geometry"] = geom_coords
@@ -725,7 +761,6 @@ def _load_parquet_item(
     except (IndexError, ValueError):
         pass
 
-    # infer dimensions based on embedding shape
     if len(actual_emb_shape) == 1:
         emb_dims = ["embedding"]
     elif len(actual_emb_shape) == 2:
@@ -986,7 +1021,33 @@ def _resolve_collection_crs(
     return wgs84, True
 
 
-def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
+@dask.delayed
+def _assemble_parquet_block(
+    contributions: list[tuple[NDArray[np.intp], np.ndarray]],
+    chunk_len: int,
+    trailing_shape: tuple[int, ...],
+    out_dtype: np.dtype,
+    fill_value: float | int,
+    has_gaps: bool,
+) -> np.ndarray:
+    shape = (1, chunk_len, *trailing_shape)
+    block = (
+        np.full(shape, fill_value, dtype=out_dtype)
+        if has_gaps
+        else np.empty(shape, dtype=out_dtype)
+    )
+    for target_cols, sub_vals in contributions:
+        block[0, target_cols] = sub_vals
+    return block
+
+
+def _load_embedding_collection_parquet(
+    collection: pystac.Collection,
+    items: pystac.ItemCollection,
+    asset_name: str,
+    bbox: BoundingBox | None,
+    geom_chunk_size: int = 10_000,
+) -> xr.DataArray:
     target_crs, to_epsg_4326 = _resolve_collection_crs(collection, items, asset_name)
 
     def _load(item):
@@ -995,13 +1056,10 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
             cube = cube.expand_dims("time")
         return cube
 
+    # Only reads lightweight WKB geometry columns; embedding reads remain delayed
     with ThreadPoolExecutor(max_workers=8) as ex:
         cubes = list(ex.map(_load, items))
 
-    # Materialise everything in ONE parallel compute (not N sequential persists)
-    cubes = dask.compute(*cubes)
-
-    # ~1.1 m in degrees for geographic CRS; 1 cm in linear units for projected CRS
     tol = 1e-5 if target_crs.is_geographic else 1e-2
     geom_index = GeometrySpatialHash(tolerance=tol)
 
@@ -1013,7 +1071,7 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
             times = cube.sizes["time"] * [_get_item_time(item)]
         time_set.update(times)
         g_idx = np.fromiter(
-            (geom_index.get_or_add(g) for g in cube.geometry.values), dtype=np.int64
+            (geom_index.get_or_add(g) for g in cube.geometry.values), dtype=np.intp
         )
         meta.append((times, g_idx, cube))
 
@@ -1021,27 +1079,151 @@ def _load_embedding_collection_parquet(collection, items, asset_name, bbox):
     t_lookup = {t: i for i, t in enumerate(time_coords)}
     geom_coords = geom_index.geometries
 
+    n_times = len(time_coords)
+    n_geoms = len(geom_coords)
+
     sample = meta[0][2]
     trailing_dims = sample.dims[2:]
     trailing_shape = sample.shape[2:]
-    dtype = np.result_type(sample.dtype, np.float32)
 
-    out = np.full(
-        (len(time_coords), len(geom_coords), *trailing_shape), np.nan, dtype=dtype
-    )
-
+    # Track occupancy to avoid upcasting quantized integer dtypes unless gaps exist
+    populated = np.zeros((n_times, n_geoms), dtype=bool)
+    indexed_items: list[tuple[NDArray[np.intp], NDArray[np.intp], da.Array]] = []
     for times, g_idx, cube in meta:
-        t_idx = np.array([t_lookup[t] for t in times])
-        vals = cube.transpose("time", "geometry", *trailing_dims).values
-        out[t_idx[:, None], g_idx[None, :]] = vals
+        t_idx = np.array([t_lookup[t] for t in times], dtype=np.intp)
+        if t_idx.size > 0 and g_idx.size > 0:
+            populated[t_idx[:, None], g_idx[None, :]] = True
+        item_da = cube.transpose("time", "geometry", *trailing_dims).data
+        indexed_items.append((t_idx, g_idx, item_da))
 
-    data = da.from_array(out, chunks={0: 1, 1: 10_000})
-    result = xr.DataArray(
+    base_dtype = np.result_type(*(c.dtype for _, _, c in indexed_items))
+    has_gaps = bool(n_times * n_geoms > 0 and not populated.all())
+
+    if not has_gaps:
+        out_dtype = base_dtype
+        fill_value: float | int = 0
+    elif np.issubdtype(base_dtype, np.floating):
+        out_dtype = base_dtype
+        fill_value = np.nan
+    else:
+        out_dtype = np.result_type(base_dtype, np.float32)
+        fill_value = np.nan
+
+    if n_times == 0 or n_geoms == 0:
+        data = da.empty(
+            (n_times, n_geoms, *trailing_shape),
+            dtype=out_dtype,
+            chunks=(1, min(n_geoms, geom_chunk_size), *trailing_shape),
+        )
+    else:
+        block_grid: list[list[da.Array]] = []
+        for t_i in range(n_times):
+            row_blocks: list[da.Array] = []
+            for g_start in range(0, n_geoms, geom_chunk_size):
+                g_end = min(g_start + geom_chunk_size, n_geoms)
+                chunk_len = g_end - g_start
+                block_shape = (1, chunk_len, *trailing_shape)
+
+                contributions = []
+                for t_idx, g_idx, item_da in indexed_items:
+                    t_matches = np.flatnonzero(t_idx == t_i)
+                    if t_matches.size == 0:
+                        continue
+                    in_chunk = (g_idx >= g_start) & (g_idx < g_end)
+                    if not in_chunk.any():
+                        continue
+                    local_rows = np.flatnonzero(in_chunk)
+                    target_cols = g_idx[in_chunk] - g_start
+                    # Slice only the needed timestep and rows from the item's Dask array
+                    sub_da = item_da[int(t_matches[-1]), local_rows]
+                    contributions.append((target_cols, sub_da))
+
+                if not contributions:
+                    row_blocks.append(
+                        da.full(
+                            block_shape,
+                            fill_value,
+                            dtype=out_dtype,
+                            chunks=block_shape,
+                        )
+                    )
+                else:
+                    delayed_block = _assemble_parquet_block(
+                        contributions=contributions,
+                        chunk_len=chunk_len,
+                        trailing_shape=trailing_shape,
+                        out_dtype=out_dtype,
+                        fill_value=fill_value,
+                        has_gaps=has_gaps,
+                    )
+                    row_blocks.append(
+                        da.from_delayed(
+                            delayed_block, shape=block_shape, dtype=out_dtype
+                        )
+                    )
+            block_grid.append(row_blocks)
+
+        if n_times == 0 or n_geoms == 0:
+            data = da.empty(
+                (n_times, n_geoms, *trailing_shape),
+                dtype=out_dtype,
+                chunks=(1, min(n_geoms, geom_chunk_size), *trailing_shape),
+            )
+        else:
+            time_rows: list[da.Array] = []
+            for t_i in range(n_times):
+                row_blocks: list[da.Array] = []
+                for g_start in range(0, n_geoms, geom_chunk_size):
+                    g_end = min(g_start + geom_chunk_size, n_geoms)
+                    chunk_len = g_end - g_start
+                    block_shape = (1, chunk_len, *trailing_shape)
+
+                    contributions = []
+                    for t_idx, g_idx, item_da in indexed_items:
+                        t_matches = np.flatnonzero(t_idx == t_i)
+                        if t_matches.size == 0:
+                            continue
+                        in_chunk = (g_idx >= g_start) & (g_idx < g_end)
+                        if not in_chunk.any():
+                            continue
+                        local_rows = np.flatnonzero(in_chunk)
+                        target_cols = g_idx[in_chunk] - g_start
+                        sub_da = item_da[int(t_matches[-1]), local_rows]
+                        contributions.append((target_cols, sub_da))
+
+                    if not contributions:
+                        row_blocks.append(
+                            da.full(
+                                block_shape,
+                                fill_value,
+                                dtype=out_dtype,
+                                chunks=block_shape,
+                            )
+                        )
+                    else:
+                        delayed_block = _assemble_parquet_block(
+                            contributions=contributions,
+                            chunk_len=chunk_len,
+                            trailing_shape=trailing_shape,
+                            out_dtype=out_dtype,
+                            fill_value=fill_value,
+                            has_gaps=has_gaps,
+                        )
+                        row_blocks.append(
+                            da.from_delayed(
+                                delayed_block, shape=block_shape, dtype=out_dtype
+                            )
+                        )
+
+                time_rows.append(da.concatenate(row_blocks, axis=1))
+
+            data = da.concatenate(time_rows, axis=0)
+
+    return xr.DataArray(
         data,
         dims=("time", "geometry", *trailing_dims),
         coords={"time": time_coords, "geometry": geom_coords},
     ).xvec.set_geom_indexes("geometry", crs=target_crs)
-    return result
 
 
 def _parse_temporal_extent(
