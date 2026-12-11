@@ -1,7 +1,7 @@
 {
     "id": "mask_embeddings",
-    "summary": "",
-    "description": "",
+    "summary": "Mask an embedding datacube",
+    "description": "Applies a mask to an embedding data cube. The embedding data cube can be of type raster of type vector. The mask has to be of the same type.\\n\\nA mask is a data cube for which corresponding pixels or geometries among data and mask are compared and those pixels in data are replaced whose values in mask are non-zero (for numbers) or true (for boolean values). The masked values are replaced with the value specified for replacement, which defaults to the no-data value of the original data cube.\\n\\nThe data cubes have to be compatible except that the horizontal spatial dimensions (axes x and y) will be aligned implicitly by resample_cube_spatial in case of raster cubes. data is the target data cube for resampling and the default parameters of resample_cube_spatial apply. All other dimensions in the mask must also be available in the raster data cube with the same name, type, reference system, resolution and labels. Dimensions can be missing in the mask with the result that the mask is applied to each label of the dimension in data that is missing in the data cube of the mask. The process fails with a DimensionMismatch exception if there's an incompatibility found between the raster data cube and the mask.",
     "categories": [
         "embeddings"
     ],
@@ -9,7 +9,7 @@
     "parameters": [
         {
             "name": "data",
-            "description": "",
+            "description": "The datacube holding the embeddings. Can be a raster or vector data cube.",
             "schema": {
                 "type": "object",
                 "subtype": "datacube"
@@ -17,7 +17,7 @@
         },
         {
             "name": "mask",
-            "description": "",
+            "description": "A mask, as a raster or vector data cube. Must be compatible with data. Every value in data must have a corresponding element in mask.",
             "schema": {
                 "type": "object",
                 "subtype": "datacube"
@@ -25,7 +25,7 @@
         },
         {
             "name": "replacement",
-            "description": "",
+            "description": "The value used to replace masked values with. null refers to the no-data value of the data cube provided for data",
             "schema": {
                 "type": "numeric"
             }

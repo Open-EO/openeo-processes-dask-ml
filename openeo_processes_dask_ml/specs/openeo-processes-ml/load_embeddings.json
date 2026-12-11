@@ -10,7 +10,7 @@
     "parameters": [
         {
             "name": "url",
-            "description": "URL to the STAC Item or Collection, where the embeddings are catalogued.",
+            "description": "URL to the STAC Item or Collection, where the embeddings are catalogued. Item or collection must implement the emb: extension.",
             "schema": {
                 "title": "URL",
                 "type": "string",
