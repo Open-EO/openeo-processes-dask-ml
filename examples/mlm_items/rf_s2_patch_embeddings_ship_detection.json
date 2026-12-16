@@ -1,0 +1,106 @@
+{
+    "type": "Feature",
+    "stac_version": "1.1.0",
+    "stac_extensions": [
+        "https://stac-extensions.github.io/mlm/v1.4.0/schema.json",
+        "https://stac-extensions.github.io/raster/v1.1.0/schema.json"
+    ],
+    "id": "rf_s2_patch_embedding_ship_detection",
+    "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [
+                    -3,
+                    30
+                ],
+                [
+                    37,
+                    30
+                ],
+                [
+                    37,
+                    45
+                ],
+                [
+                    -3,
+                    45
+                ],
+                [
+                    -3,
+                    30
+                ]
+            ]
+        ]
+    },
+    "bbox": [
+        -3,
+        30,
+        37,
+        45
+    ],
+    "properties": {
+        "description": "A scikit-learn RF classification model to detect ships in S2 Terramind Tokenizer patch embeddings in the mediterranean",
+        "mlm:name": "Embedding classifier",
+        "mlm:tasks": [
+            "classification"
+        ],
+        "mlm:architecture": "RandomForest",
+        "mlm:framework": "scikit-learn",
+        "mlm:pretrained": true,
+        "mlm:input": [
+            {
+                "name": "Sentinel-1 terramind patch embeddings",
+                "bands": [],
+                "input": {
+                    "shape": [
+                        14,
+                        14,
+                        5
+                    ],
+                    "dim_order": [
+                        "patch_x",
+                        "patch_y",
+                        "embedding"
+                    ],
+                    "data_type": "float32"
+                },
+                "value_scaling": null,
+                "resize_type": null,
+                "pre_processing_function": null
+            }
+        ],
+        "mlm:output": [
+            {
+                "name": "classification",
+                "tasks": [
+                    "classification"
+                ],
+                "result": {
+                    "shape": [
+                        1
+                    ],
+                    "dim_order": [
+                        "ship"
+                    ],
+                    "data_type": "int8"
+                },
+                "post_processing_function": null
+            }
+        ],
+        "datetime": "2026-09-29T15:24:55.694661Z"
+    },
+    "links": [],
+    "assets": {
+        "weights_s1": {
+            "href": "https://e2s.s3.eu-de.cloud-object-storage.appdomain.cloud/models/rf_s2_ship_detection_optimized.joblib",
+            "type": "application/octet-stream; application=scikit-learn",
+            "title": "Serialized RF Model",
+            "mlm:artifact_type": "joblib.dump",
+            "roles": [
+                "mlm:model",
+                "mlm:weights"
+            ]
+        }
+    }
+}
